@@ -5452,6 +5452,409 @@ hysteria2_wait_acme_certificate() {
   return 1
 }
 
+# Hysteria Realms runs alongside the direct Hysteria service.
+HY2_REALM_HUB_DIR="/etc/hysteria-realm-server"
+HY2_REALM_HUB_UNIT="hysteria-realm-server.service"
+HY2_REALM_DIR="/etc/hysteria2-realm"
+HY2_REALM_UNIT="hysteria2-realm.service"
+HY2_REALM_RENEW_HOOK="/etc/letsencrypt/renewal-hooks/deploy/gecko-hysteria-realm"
+
+hysteria_realm_lock() {
+  [[ "$(id -u)" -eq 0 ]] || { echo "Please run as root."; return 1; }
+  systemctl show -p SystemState --value >/dev/null 2>&1 || { echo "A running systemd is required."; return 1; }
+  exec 9>/run/gecko-hysteria-realm.lock || return 1
+  flock -n 9 || { echo "Another Realm operation is in progress."; return 1; }
+}
+
+hysteria_realm_download() {
+  local url="$1" digest="$2" file="$3"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$url" == https://github.com/* ]] || {
+    echo "Missing or invalid SHA-256 metadata for the official release." >&2
+    return 1
+  }
+  curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 --proto '=https' --proto-redir '=https' \
+    -o "$file" "$url" &&
+    printf '%s  %s\n' "${digest#sha256:}" "$file" | sha256sum --check --status || {
+      echo "Download or SHA-256 verification failed." >&2
+      return 1
+    }
+  chmod 0755 "$file"
+}
+
+hysteria_realm_publish() {
+  local stage="$1" dir="$2" unit="$3" unit_file="/etc/systemd/system/$3"
+  [[ ! -e "$dir" && ! -L "$dir" && ! -e "$unit_file" && ! -L "$unit_file" ]] || {
+    echo "Realm files already exist. Use the Realm menu to manage or remove them."
+    return 1
+  }
+  mv -T -- "$stage" "$dir" || return 1
+  if mv -- "$dir/service" "$unit_file" &&
+    systemctl daemon-reload && systemctl enable --now "$unit"; then
+    return 0
+  fi
+  hysteria_realm_remove_files "$dir" "$unit"
+  return 1
+}
+
+hysteria_realm_remove_files() {
+  local dir="$1" unit="$2"
+  if [[ -f "/etc/systemd/system/$unit" ]]; then
+    systemctl disable --now "$unit" || return 1
+    rm -- "/etc/systemd/system/$unit" || return 1
+  fi
+  rm -rf -- "$dir" && systemctl daemon-reload
+}
+
+hysteria_realm_valid_port() {
+  [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+hysteria_realm_tls_files() {
+  local name="$1" cert="$2" key="$3" cert_pub key_pub
+  [[ "$cert" == /* && "$key" == /* && -f "$cert" && -f "$key" ]] || {
+    echo "Enter absolute paths to the full certificate chain and its private key." >&2
+    return 1
+  }
+  openssl verify -purpose sslserver -verify_hostname "$name" -untrusted "$cert" "$cert" >/dev/null || return 1
+  cert_pub="$(openssl x509 -in "$cert" -noout -pubkey)" &&
+    key_pub="$(openssl pkey -in "$key" -passin pass: -pubout)" &&
+    [[ "$cert_pub" == "$key_pub" ]] || {
+      echo "The certificate and unencrypted private key must match." >&2
+      return 1
+    }
+}
+
+hysteria_realm_renew_hook() (
+  [[ -d /etc/letsencrypt ]] || return 0
+  local stage
+  stage="$(mktemp /etc/letsencrypt/.gecko-realm.XXXXXX)" || return 1
+  trap 'rm -f -- "$stage"' EXIT
+  cat >"$stage" <<'EOF' || return 1
+#!/bin/sh
+[ -n "${RENEWED_LINEAGE:-}" ] || exit 0
+result=0
+if [ "$RENEWED_LINEAGE/fullchain.pem" -ef /etc/hysteria-realm-server/server.crt ]; then
+  systemctl try-restart hysteria-realm-server.service || result=1
+fi
+if [ "$RENEWED_LINEAGE/fullchain.pem" -ef /etc/hysteria2-realm/server.crt ]; then
+  systemctl try-restart hysteria2-realm.service || result=1
+fi
+exit "$result"
+EOF
+  install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy &&
+    chmod 0755 "$stage" && mv -- "$stage" "$HY2_REALM_RENEW_HOOK"
+)
+
+hysteria_realm_install_hub() (
+  local domain port endpoint mode cert key token stage arch release url digest sockets tries
+  hysteria_realm_lock || return 1
+  if [[ -e "$HY2_REALM_HUB_DIR" || -e "/etc/systemd/system/$HY2_REALM_HUB_UNIT" ]]; then
+    echo "Realm rendezvous is already installed. Use the Realm menu to manage it."
+    return 1
+  fi
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "Official Realm rendezvous binaries are available for amd64 and arm64."; return 1 ;;
+  esac
+  gecko_ensure_system_tools curl jq openssl ss sha256sum || return 1
+
+  read -rp "Realm DNS hostname: " domain || return 1
+  xhttp_is_hostname "$domain" || { echo "Enter a valid DNS hostname."; return 1; }
+  domain="${domain,,}"
+  read -rp "Realm HTTPS port [443]: " port || return 1
+  port="${port:-443}"
+  hysteria_realm_valid_port "$port" || { echo "Invalid TCP port."; return 1; }
+  port="$((10#$port))"
+  sockets="$(ss -H -ltn "sport = :$port")" || return 1
+  [[ -z "$sockets" ]] || { echo "TCP $port is already in use. Choose a free port, such as 8443."; return 1; }
+  endpoint="$domain"
+  [[ "$port" == 443 ]] || endpoint="$domain:$port"
+
+  read -rp "HTTPS certificate: 1) Let's Encrypt (TCP 80)  2) Existing certificate and key [1]: " mode || return 1
+  case "${mode:-1}" in
+    1)
+      sockets="$(ss -H -ltn 'sport = :80')" || return 1
+      [[ -z "$sockets" && "$port" != 80 ]] || {
+        echo "Standalone issuance and renewal need free TCP 80. Select an existing certificate or another HTTPS port."
+        return 1
+      }
+      gecko_ensure_system_tools certbot || return 1
+      certbot certonly --standalone --non-interactive --agree-tos --keep-until-expiring \
+        --register-unsafely-without-email --cert-name "gecko-realm-$domain" -d "$domain" || return 1
+      cert="/etc/letsencrypt/live/gecko-realm-$domain/fullchain.pem"
+      key="/etc/letsencrypt/live/gecko-realm-$domain/privkey.pem"
+      ;;
+    2)
+      read -rp "Full certificate chain path: " cert || return 1
+      read -rp "Private key path: " key || return 1
+      ;;
+    *) echo "Invalid certificate option."; return 1 ;;
+  esac
+  hysteria_realm_tls_files "$domain" "$cert" "$key" || return 1
+  token="$(openssl rand -hex 32)" || return 1
+
+  release="$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 30 \
+    'https://api.github.com/repos/HyNetworks/hysteria-realm-server/releases/latest' |
+    jq -er --arg name "hysteria-realm-server-linux-$arch" \
+      '.assets[] | select(.name == $name) | [.browser_download_url, .digest] | @tsv')" || {
+      echo "Could not find the official Realm release for $arch."
+      return 1
+    }
+  IFS=$'\t' read -r url digest <<<"$release"
+  stage="$(mktemp -d /etc/.gecko-realm-hub.XXXXXX)" || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  umask 077
+  hysteria_realm_download "$url" "$digest" "$stage/realm-server" || return 1
+  ln -s -- "$cert" "$stage/server.crt" && ln -s -- "$key" "$stage/server.key" || return 1
+  printf 'HYSTERIA_REALM_TOKEN=%s\nHYSTERIA_REALM_LISTEN=:%s\n' "$token" "$port" >"$stage/service.env" &&
+    printf '%s\n' "$endpoint" >"$stage/endpoint" || return 1
+  chmod 0755 "$stage" || return 1
+  cat >"$stage/service" <<EOF || return 1
+[Unit]
+Description=Hysteria Realm HTTPS rendezvous
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+EnvironmentFile=$HY2_REALM_HUB_DIR/service.env
+LoadCredential=server.crt:$HY2_REALM_HUB_DIR/server.crt
+LoadCredential=server.key:$HY2_REALM_HUB_DIR/server.key
+ExecStart=/bin/sh -c 'exec $HY2_REALM_HUB_DIR/realm-server --cert "\$\${CREDENTIALS_DIRECTORY}/server.crt" --key "\$\${CREDENTIALS_DIRECTORY}/server.key"'
+DynamicUser=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "$stage/service" || return 1
+  hysteria_realm_publish "$stage" "$HY2_REALM_HUB_DIR" "$HY2_REALM_HUB_UNIT" || return 1
+  for ((tries=0; tries<10; tries++)); do
+    if curl --silent --noproxy '*' --max-time 2 --resolve "$domain:$port:127.0.0.1" \
+      --output /dev/null "https://$endpoint/"; then
+      break
+    fi
+    sleep 1
+  done
+  if (( tries == 10 )); then
+    echo "Realm HTTPS did not pass the local certificate and listener check."
+    journalctl -u "$HY2_REALM_HUB_UNIT" -n 12 --no-pager
+    hysteria_realm_remove_files "$HY2_REALM_HUB_DIR" "$HY2_REALM_HUB_UNIT"
+    return 1
+  fi
+
+  hysteria_realm_renew_hook || echo "Warning: Could not install the certificate renewal restart hook."
+  printf 'Realm HTTPS is ready. Allow inbound TCP %s in the firewall.\n' "$port"
+  hysteria_realm_show_hub
+)
+
+hysteria_realm_show_hub() {
+  local key token
+  [[ -r "$HY2_REALM_HUB_DIR/endpoint" && -r "$HY2_REALM_HUB_DIR/service.env" ]] || {
+    echo "Realm rendezvous is not installed."
+    return 1
+  }
+  IFS='=' read -r key token <"$HY2_REALM_HUB_DIR/service.env" || return 1
+  [[ "$key" == HYSTERIA_REALM_TOKEN && -n "$token" ]] || return 1
+  printf 'Realm endpoint: %s\nPrivate token: %s\n' "$(<"$HY2_REALM_HUB_DIR/endpoint")" "$token"
+}
+
+hysteria_realm_install_backend() (
+  local endpoint domain port token encoded_token name auth stage mode sni="" cert key pin=""
+  local info tag url digest version uri link tls_query invocation tries
+  local obfs_type="" obfs_password obfs_config="" obfs_query=""
+  hysteria_realm_lock || return 1
+  if [[ -e "$HY2_REALM_DIR" || -e "/etc/systemd/system/$HY2_REALM_UNIT" ]]; then
+    echo "Hysteria 2 Realm is already installed. Use the Realm menu to manage it."
+    return 1
+  fi
+  gecko_ensure_system_tools curl jq python3 openssl sha256sum || return 1
+  read -rp "Realm endpoint (hostname or hostname:port): " endpoint || return 1
+  domain="${endpoint%%:*}"
+  xhttp_is_hostname "$domain" || { echo "Enter a valid Realm DNS hostname."; return 1; }
+  port=443
+  if [[ "$endpoint" == *:* ]]; then
+    port="${endpoint#*:}"
+    hysteria_realm_valid_port "$port" || { echo "Invalid TCP port."; return 1; }
+    port="$((10#$port))"
+  fi
+  endpoint="${domain,,}"
+  [[ "$port" == 443 ]] || endpoint="$endpoint:$port"
+  curl -sS --noproxy '*' --max-time 10 --output /dev/null "https://$endpoint/" || return 1
+
+  read -rsp "Private Realm token: " token || return 1
+  printf '\n'
+  [[ -n "$token" && "$token" != *[[:cntrl:]]* ]] || { echo "Invalid Realm token."; return 1; }
+  encoded_token="$(printf '%s' "$token" | jq -sRr @uri)" || return 1
+  name="$(openssl rand -hex 12)" && auth="$(openssl rand -hex 24)" || return 1
+  uri="realm://$encoded_token@$endpoint/$name"
+
+  stage="$(mktemp -d /etc/.gecko-realm-hy2.XXXXXX)" || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  umask 077
+  read -rp "Hysteria TLS: 1) Generate a pinned certificate  2) Use a trusted certificate [1]: " mode || return 1
+  case "${mode:-1}" in
+    1)
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+        -subj "/CN=$name" -keyout "$stage/server.key" -out "$stage/server.crt" || return 1
+      pin="$(hysteria2_certificate_pin "$stage/server.crt")" || return 1
+      tls_query="insecure=1&pinSHA256=$pin"
+      ;;
+    2)
+      read -rp "Hysteria certificate DNS name (SNI): " sni || return 1
+      xhttp_is_hostname "$sni" || { echo "Enter a valid Hysteria certificate DNS name."; return 1; }
+      read -rp "Full certificate chain path: " cert || return 1
+      read -rp "Private key path: " key || return 1
+      hysteria_realm_tls_files "$sni" "$cert" "$key" || return 1
+      ln -s -- "$cert" "$stage/server.crt" && ln -s -- "$key" "$stage/server.key" || return 1
+      tls_query="sni=$sni"
+      ;;
+    *) echo "Invalid certificate option."; return 1 ;;
+  esac
+  read -rp "Hysteria obfuscation: 1) Off  2) Salamander  3) Gecko [1]: " mode || return 1
+  case "${mode:-1}" in
+    1) ;;
+    2) obfs_type=salamander ;;
+    3) obfs_type=gecko ;;
+    *) echo "Invalid obfuscation option."; return 1 ;;
+  esac
+  if [[ -n "$obfs_type" ]]; then
+    obfs_password="$(openssl rand -hex 24)" || return 1
+    printf -v obfs_config 'obfs:\n  type: %s\n  %s:\n    password: "%s"\n' \
+      "$obfs_type" "$obfs_type" "$obfs_password"
+    obfs_query="&obfs=$obfs_type&obfs-password=$obfs_password"
+  fi
+  info="$(hysteria_latest_release_info)" || return 1
+  IFS=$'\t' read -r tag url digest <<<"$info"
+  [[ "$tag" =~ ^app/v[0-9]+\.[0-9]+\.[0-9]+$ &&
+    "$(printf '%s\n' v2.9.0 "${tag#app/}" | sort -V | head -n 1)" == v2.9.0 ]] || {
+    echo "The official Hysteria Core must support Realm (2.9.0 or later)."
+    return 1
+  }
+  # Keep a distinct process name from the direct installer's legacy pkill.
+  hysteria_realm_download "$url" "$digest" "$stage/hy2-realm-core" || return 1
+  version="$(hysteria_version_from_binary "$stage/hy2-realm-core")" && [[ "$version" == "${tag#app/}" ]] || {
+    echo "The downloaded Hysteria Core version could not be verified."
+    return 1
+  }
+
+  {
+    printf 'listen: "%s"\ntls:\n  cert: server.crt\n  key: server.key\n' "$uri"
+    [[ -z "$pin" ]] || printf '  sniGuard: disable\n'
+    printf 'auth:\n  type: password\n  password: "%s"\n%s' "$auth" "$obfs_config"
+  } >"$stage/server.yaml" || return 1
+  {
+    printf 'server: "%s"\nauth: "%s"\ntls:\n' "$uri" "$auth"
+    if [[ -n "$pin" ]]; then
+      printf '  insecure: true\n  pinSHA256: "%s"\n' "$pin"
+    else
+      printf '  sni: "%s"\n' "$sni"
+    fi
+    printf '%ssocks5:\n  listen: 127.0.0.1:1080\n' "$obfs_config"
+  } >"$stage/client.yaml" || return 1
+  link="hysteria2+realm://${uri#realm://}?auth=$auth&$tls_query$obfs_query#Hysteria-Realm"
+  printf '%s\n' "$link" >"$stage/client.link" || return 1
+  chmod 0755 "$stage" || return 1
+  cat >"$stage/service" <<EOF || return 1
+[Unit]
+Description=Hysteria 2 Realm backend
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+Environment=HYSTERIA_LOG_LEVEL=info
+LoadCredential=server.yaml:$HY2_REALM_DIR/server.yaml
+LoadCredential=server.crt:$HY2_REALM_DIR/server.crt
+LoadCredential=server.key:$HY2_REALM_DIR/server.key
+ExecStart=/bin/sh -c 'cd "\$\${CREDENTIALS_DIRECTORY}" && exec $HY2_REALM_DIR/hy2-realm-core server -c server.yaml'
+DynamicUser=yes
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 0644 "$stage/service" || return 1
+  hysteria_realm_publish "$stage" "$HY2_REALM_DIR" "$HY2_REALM_UNIT" || return 1
+  if [[ -n "$sni" ]]; then
+    hysteria_realm_renew_hook || echo "Warning: Could not install the certificate renewal restart hook."
+  fi
+
+  for ((tries=0; tries<30; tries++)); do
+    invocation="$(systemctl show -p InvocationID --value "$HY2_REALM_UNIT")"
+    if [[ "$invocation" =~ ^[0-9a-f]{32}$ ]] && systemctl is-active --quiet "$HY2_REALM_UNIT" &&
+      journalctl -b "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep 'realm registered' >/dev/null; then
+      echo "Hysteria $version registered with Realm successfully."
+      hysteria_realm_show_client
+      return
+    fi
+    sleep 1
+  done
+  echo "Realm registration has not been confirmed. Check the HTTPS endpoint, token and UDP access to STUN."
+  echo "The backend will retry. See journalctl -u $HY2_REALM_UNIT for details."
+  return 1
+)
+
+hysteria_realm_show_client() {
+  [[ -r "$HY2_REALM_DIR/client.link" && -r "$HY2_REALM_DIR/client.yaml" ]] || {
+    echo "Hysteria 2 Realm is not installed."
+    return 1
+  }
+  printf 'Official client YAML: %s/client.yaml\nPrivate import link (apps that support hysteria2+realm):\n' "$HY2_REALM_DIR"
+  cat -- "$HY2_REALM_DIR/client.link"
+  printf '%s\n' "From the client network, run: hysteria client -c client.yaml" \
+    "Then test traffic: curl --noproxy '' --proxy socks5h://127.0.0.1:1080 --max-time 20 https://www.cloudflare.com/cdn-cgi/trace"
+}
+
+hysteria_realm_remove() (
+  local dir="$1" unit="$2" confirm
+  hysteria_realm_lock || return 1
+  [[ -d "$dir" || -f "/etc/systemd/system/$unit" ]] || { echo "$unit is not installed."; return 1; }
+  read -rp "Remove $unit and its Realm credentials? [y/N]: " confirm || return 1
+  [[ "${confirm,,}" == y ]] || return 0
+  hysteria_realm_remove_files "$dir" "$unit" || return 1
+  if [[ ! -d "$HY2_REALM_HUB_DIR" && ! -d "$HY2_REALM_DIR" ]]; then
+    rm -f -- "$HY2_REALM_RENEW_HOOK" || return 1
+  fi
+  echo "Removed $unit."
+)
+
+hysteria2_realm_menu() {
+  local choice
+  [[ "$(id -u)" -eq 0 ]] || { echo "Please run as root."; return 1; }
+  while true; do
+    echo
+    echo " Hysteria 2 Realms"
+    echo " 1) Install HTTPS rendezvous (run on the Realm server)"
+    echo " 2) Install Hysteria 2 Realm backend (run on the HY2 server)"
+    echo " 3) Show Realm endpoint and token"
+    echo " 4) Show client YAML path and link"
+    echo " 5) Show Realm service status"
+    echo " 6) Remove Realm rendezvous"
+    echo " 7) Remove Hysteria 2 Realm backend"
+    echo " 0) Back"
+    read -rp "Choose: " choice || return 0
+    case "$choice" in
+      1) hysteria_realm_install_hub ;;
+      2) hysteria_realm_install_backend ;;
+      3) hysteria_realm_show_hub ;;
+      4) hysteria_realm_show_client ;;
+      5) systemctl --no-pager --lines=0 status "$HY2_REALM_HUB_UNIT" "$HY2_REALM_UNIT" ;;
+      6) hysteria_realm_remove "$HY2_REALM_HUB_DIR" "$HY2_REALM_HUB_UNIT" ;;
+      7) hysteria_realm_remove "$HY2_REALM_DIR" "$HY2_REALM_UNIT" ;;
+      0) return 0 ;;
+      *) echo "Invalid choice." ;;
+    esac
+  done
+}
+
 install_hysteria2_gecko_v292() {
   local HY2_PIN_SHA256="" HY2_LINK_HOST HY2_REQUESTED_VERSION
   local HY2_BBR_PROFILE HY2_CONGESTION_CONFIG HY2_TLS_MODE HY2_TLS_CONFIG HY2_TLS_QUERY
@@ -10903,7 +11306,7 @@ while true; do
 
   echo -e "1)  \e[93mTUI Menu\e[0m"
   echo -e "2)  \e[93mLegacy Menu\e[0m"
-  echo -e "3)  \e[96mHysteria2 + Gecko / Salamander + Masquerade [Core: $(hysteria_core_version)]\e[0m"
+  echo -e "3)  \e[96mHysteria2 + Gecko / Salamander + Masquerade / Realms [Core: $(hysteria_core_version)]\e[0m"
   echo -e "4)  \e[92mApply Optimize 10 + 12 (Network + System Limits)\e[0m"
   echo -e "5)  \e[96mHysteria2 Gecko Port Hop Menu (Kharej only)\e[0m"
   echo -e "6)  \e[93mGECKO WARP Proxy Outbound Menu\e[0m"
@@ -10940,6 +11343,7 @@ while true; do
       echo " 1) Update Core only (Current: $(hysteria_core_version))"
       echo " 2) Reinstall / Repair Hysteria2 + Gecko / Salamander"
       echo " 3) Uninstall"
+      echo " 4) Hysteria 2 Realms"
       echo " 0) Cancel"
       echo "======================================================="
       read -rp "Choose: " HY2_MANAGE_CHOICE
@@ -10947,11 +11351,20 @@ while true; do
         1) clear; update_hysteria2_gecko_core ;;
         2) clear; install_hysteria2_gecko_v292 ;;
         3) clear; uninstall_hysteria2_gecko_v292 ;;
+        4) clear; hysteria2_realm_menu ;;
         *) echo "Cancelled." ;;
       esac
     else
       clear
-      install_hysteria2_gecko_v292
+      echo " 1) Install Hysteria2 Gecko / Salamander (direct)"
+      echo " 4) Hysteria 2 Realms"
+      echo " 0) Cancel"
+      read -rp "Choose: " HY2_MANAGE_CHOICE
+      case "$HY2_MANAGE_CHOICE" in
+        1) install_hysteria2_gecko_v292 ;;
+        4) hysteria2_realm_menu ;;
+        *) echo "Cancelled." ;;
+      esac
     fi
     read -rp "Press Enter to return to menu..."
     ;;
