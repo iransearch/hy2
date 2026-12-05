@@ -5054,6 +5054,8 @@ hysteria_record_core_version() {
 
 hysteria_latest_release_info() {
   local arch release_data
+  local -a curl_options=(--retry 3 --connect-timeout 15)
+  (( $# == 0 )) || curl_options=("$@")
   case "$(uname -m)" in
     x86_64|amd64) arch="amd64" ;;
     aarch64|arm64) arch="arm64" ;;
@@ -5077,7 +5079,7 @@ hysteria_latest_release_info() {
   fi
 
   release_data="$(
-    curl -fsSL --retry 3 --connect-timeout 15 \
+    curl -fsSL "${curl_options[@]}" \
       -H 'Accept: application/vnd.github+json' \
       -H 'X-GitHub-Api-Version: 2022-11-28' \
       -H 'Cache-Control: no-cache' \
@@ -5694,16 +5696,79 @@ hysteria_realm_show_hub() {
   printf 'Realm endpoint: %s\nPrivate token: %s\n' "$(<"$HY2_REALM_HUB_DIR/endpoint")" "$token"
 }
 
+hysteria_realm_core_supports() {
+  local version="$1" minimum="$2"
+  [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ &&
+    "$(printf '%s\n' "$minimum" "$version" | sort -V | head -n 1)" == "$minimum" ]]
+}
+
+hysteria_realm_prepare_core() {
+  local target="$1" minimum="$2" installed="/usr/local/bin/hysteria" current=""
+  local choice default=2 source info tag url digest version
+  if [[ ! -x "$installed" ]]; then
+    installed="$(type -P hysteria || true)"
+  fi
+  current="$(hysteria_version_from_binary "$installed" || true)"
+  if hysteria_realm_core_supports "$current" "$minimum"; then
+    default=1
+    printf ' 1) Use installed Hysteria Core (%s)\n' "$current"
+  fi
+  echo " 2) Download the latest official Hysteria Core"
+  echo " 3) Use an official Hysteria binary already copied to this server"
+  read -rp "Hysteria Core source [$default]: " choice || return 1
+  choice="${choice:-$default}"
+
+  if [[ "$choice" == 2 ]]; then
+    echo "Checking the official Hysteria release on GitHub..."
+    if gecko_ensure_system_tools python3 sha256sum &&
+      info="$(hysteria_latest_release_info --connect-timeout 6 --max-time 12)"; then
+      IFS=$'\t' read -r tag url digest <<<"$info"
+      if [[ "$tag" == app/* ]] && hysteria_realm_core_supports "${tag#app/}" "$minimum" &&
+        hysteria_realm_download "$url" "$digest" "$target" &&
+        version="$(hysteria_version_from_binary "$target")" && [[ "$version" == "${tag#app/}" ]]; then
+        return 0
+      fi
+    fi
+    echo "Could not fetch and verify the official Hysteria Core. You can continue with a local binary."
+    choice=3
+  fi
+
+  case "$choice" in
+    1)
+      hysteria_realm_core_supports "$current" "$minimum" || {
+        echo "No compatible Hysteria Core was found. Realm needs $minimum or later for these settings."
+        return 1
+      }
+      source="$installed"
+      ;;
+    3)
+      read -rp "Path to the official Hysteria binary (blank to cancel): " source || return 1
+      [[ -n "$source" ]] || return 1
+      [[ -f "$source" && -r "$source" ]] || { echo "The Hysteria binary is not readable."; return 1; }
+      ;;
+    *) echo "Invalid Hysteria Core source."; return 1 ;;
+  esac
+
+  # Install an independent copy with a process name separate from direct Hysteria.
+  install -m 0755 -- "$source" "$target" || return 1
+  version="$(hysteria_version_from_binary "$target" || true)"
+  hysteria_realm_core_supports "$version" "$minimum" || {
+    echo "Use a Hysteria Linux binary for this server's CPU architecture, version $minimum or later."
+    return 1
+  }
+  printf 'Using local Hysteria Core %s.\n' "$version"
+}
+
 hysteria_realm_install_backend() (
   local endpoint domain port token encoded_token name auth stage mode sni="" cert key pin=""
-  local info tag url digest version uri link tls_query invocation tries
+  local minimum_version=v2.9.0 version uri link tls_query invocation tries
   local obfs_type="" obfs_password obfs_config="" obfs_query=""
   hysteria_realm_lock || return 1
   if [[ -e "$HY2_REALM_DIR" || -e "/etc/systemd/system/$HY2_REALM_UNIT" ]]; then
     echo "Hysteria 2 Realm is already installed. Use the Realm menu to manage it."
     return 1
   fi
-  gecko_ensure_system_tools curl jq python3 openssl sha256sum || return 1
+  gecko_ensure_system_tools curl jq openssl || return 1
   read -rp "Realm endpoint (hostname or hostname:port): " endpoint || return 1
   domain="${endpoint%%:*}"
   xhttp_is_hostname "$domain" || { echo "Enter a valid Realm DNS hostname."; return 1; }
@@ -5750,7 +5815,7 @@ hysteria_realm_install_backend() (
   case "${mode:-1}" in
     1) ;;
     2) obfs_type=salamander ;;
-    3) obfs_type=gecko ;;
+    3) obfs_type=gecko; minimum_version=v2.9.2 ;;
     *) echo "Invalid obfuscation option."; return 1 ;;
   esac
   if [[ -n "$obfs_type" ]]; then
@@ -5759,19 +5824,8 @@ hysteria_realm_install_backend() (
       "$obfs_type" "$obfs_type" "$obfs_password"
     obfs_query="&obfs=$obfs_type&obfs-password=$obfs_password"
   fi
-  info="$(hysteria_latest_release_info)" || return 1
-  IFS=$'\t' read -r tag url digest <<<"$info"
-  [[ "$tag" =~ ^app/v[0-9]+\.[0-9]+\.[0-9]+$ &&
-    "$(printf '%s\n' v2.9.0 "${tag#app/}" | sort -V | head -n 1)" == v2.9.0 ]] || {
-    echo "The official Hysteria Core must support Realm (2.9.0 or later)."
-    return 1
-  }
-  # Keep a distinct process name from the direct installer's legacy pkill.
-  hysteria_realm_download "$url" "$digest" "$stage/hy2-realm-core" || return 1
-  version="$(hysteria_version_from_binary "$stage/hy2-realm-core")" && [[ "$version" == "${tag#app/}" ]] || {
-    echo "The downloaded Hysteria Core version could not be verified."
-    return 1
-  }
+  hysteria_realm_prepare_core "$stage/hy2-realm-core" "$minimum_version" || return 1
+  version="$(hysteria_version_from_binary "$stage/hy2-realm-core")" || return 1
 
   {
     printf 'listen: "%s"\ntls:\n  cert: server.crt\n  key: server.key\n' "$uri"
