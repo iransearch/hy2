@@ -5547,6 +5547,8 @@ EOF
 
 hysteria_realm_install_hub() (
   local domain port endpoint mode cert key token stage arch release url digest sockets tries
+  local cert_default=1 cert_name webroot http_listener
+  local -a acme_args
   hysteria_realm_lock || return 1
   if [[ -e "$HY2_REALM_HUB_DIR" || -e "/etc/systemd/system/$HY2_REALM_HUB_UNIT" ]]; then
     echo "Realm rendezvous is already installed. Use the Realm menu to manage it."
@@ -5571,19 +5573,47 @@ hysteria_realm_install_hub() (
   endpoint="$domain"
   [[ "$port" == 443 ]] || endpoint="$domain:$port"
 
-  read -rp "HTTPS certificate: 1) Let's Encrypt (TCP 80)  2) Existing certificate and key [1]: " mode || return 1
-  case "${mode:-1}" in
-    1)
-      sockets="$(ss -H -ltn 'sport = :80')" || return 1
-      [[ -z "$sockets" && "$port" != 80 ]] || {
-        echo "Standalone issuance and renewal need free TCP 80. Select an existing certificate or another HTTPS port."
+  http_listener="$(ss -H -ltn 'sport = :80')" || return 1
+  if [[ "$port" == 80 ]]; then
+    cert_default=2
+  elif [[ -n "$http_listener" ]]; then
+    cert_default=3
+    echo "TCP 80 is already in use. Webroot can issue a certificate through the existing web server."
+  fi
+  echo "HTTPS certificate"
+  echo " 1) Let's Encrypt standalone (free TCP 80)"
+  echo " 2) Existing certificate and key"
+  echo " 3) Let's Encrypt Webroot (existing web server on TCP 80)"
+  read -rp "Choose [$cert_default]: " mode || return 1
+  mode="${mode:-$cert_default}"
+  if [[ "$mode" == 1 && -n "$http_listener" ]]; then
+    echo "Switching to Webroot to keep the TCP 80 listener running."
+    mode=3
+  fi
+  case "$mode" in
+    1|3)
+      [[ "$port" != 80 ]] || {
+        echo "Let's Encrypt HTTP-01 needs TCP 80 for renewal. Choose a different Realm HTTPS port or use an existing certificate."
         return 1
       }
+      if [[ "$mode" == 3 ]]; then
+        read -rp "Absolute webroot path serving http://$domain/.well-known/acme-challenge/: " webroot || return 1
+        [[ "$webroot" == /* && -d "$webroot" ]] || {
+          echo "Enter the existing web server's absolute document root for $domain."
+          return 1
+        }
+        acme_args=(--webroot --webroot-path "$webroot")
+        # Keep renewal settings separate from older standalone installations.
+        cert_name="gecko-realm-webroot-$domain"
+      else
+        acme_args=(--standalone)
+        cert_name="gecko-realm-$domain"
+      fi
       gecko_ensure_system_tools certbot || return 1
-      certbot certonly --standalone --non-interactive --agree-tos --keep-until-expiring \
-        --register-unsafely-without-email --cert-name "gecko-realm-$domain" -d "$domain" || return 1
-      cert="/etc/letsencrypt/live/gecko-realm-$domain/fullchain.pem"
-      key="/etc/letsencrypt/live/gecko-realm-$domain/privkey.pem"
+      certbot certonly "${acme_args[@]}" --non-interactive --agree-tos --keep-until-expiring \
+        --register-unsafely-without-email --cert-name "$cert_name" -d "$domain" || return 1
+      cert="/etc/letsencrypt/live/$cert_name/fullchain.pem"
+      key="/etc/letsencrypt/live/$cert_name/privkey.pem"
       ;;
     2)
       read -rp "Full certificate chain path: " cert || return 1
