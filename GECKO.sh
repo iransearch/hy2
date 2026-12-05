@@ -5052,19 +5052,23 @@ hysteria_record_core_version() {
   chmod 0644 "$HYSTERIA_CORE_VERSION_FILE" 2>/dev/null || true
 }
 
+hysteria_linux_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    i386|i486|i586|i686) echo 386 ;;
+    armv7l|armv7) echo armv7 ;;
+    armv6l|armv6) echo armv6 ;;
+    riscv64|s390x) uname -m ;;
+    *) echo "Unsupported CPU architecture: $(uname -m)" >&2; return 1 ;;
+  esac
+}
+
 hysteria_latest_release_info() {
   local arch release_data
   local -a curl_options=(--retry 3 --connect-timeout 15)
   (( $# == 0 )) || curl_options=("$@")
-  case "$(uname -m)" in
-    x86_64|amd64) arch="amd64" ;;
-    aarch64|arm64) arch="arm64" ;;
-    i386|i486|i586|i686) arch="386" ;;
-    armv7l|armv7) arch="armv7" ;;
-    armv6l|armv6) arch="armv6" ;;
-    riscv64|s390x) arch="$(uname -m)" ;;
-    *) echo "Unsupported CPU architecture: $(uname -m)" >&2; return 1 ;;
-  esac
+  arch="$(hysteria_linux_arch)" || return 1
 
   if ! command -v python3 >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
@@ -5470,17 +5474,25 @@ hysteria_realm_lock() {
 
 hysteria_realm_download() {
   local url="$1" digest="$2" file="$3"
+  shift 3
+  local -a curl_options=(--retry 2 --connect-timeout 10 --max-time 120)
+  (( $# == 0 )) || curl_options=("$@")
   [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$url" == https://github.com/* ]] || {
     echo "Missing or invalid SHA-256 metadata for the official release." >&2
     return 1
   }
-  curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 --proto '=https' --proto-redir '=https' \
+  curl -fsSL "${curl_options[@]}" --proto '=https' --proto-redir '=https' \
     -o "$file" "$url" &&
-    printf '%s  %s\n' "${digest#sha256:}" "$file" | sha256sum --check --status || {
+    hysteria_realm_verify_digest "$digest" "$file" || {
       echo "Download or SHA-256 verification failed." >&2
       return 1
     }
   chmod 0755 "$file"
+}
+
+hysteria_realm_verify_digest() {
+  [[ "$1" =~ ^sha256:[0-9a-f]{64}$ ]] &&
+    printf '%s  %s\n' "${1#sha256:}" "$2" | sha256sum --check --status
 }
 
 hysteria_realm_publish() {
@@ -5702,9 +5714,83 @@ hysteria_realm_core_supports() {
     "$(printf '%s\n' "$minimum" "$version" | sort -V | head -n 1)" == "$minimum" ]]
 }
 
+hysteria_realm_pinned_core() {
+  local arch digest version=v2.14.0
+  arch="$(hysteria_linux_arch)" || return 1
+  # Official GitHub release asset digests used when the release API cannot be reached.
+  case "$arch" in
+    amd64) digest=fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2 ;;
+    arm64) digest=e7c52241299fe85aba11e9d36e85d8d88ddbb5799ac0e33d272219d20e313bab ;;
+    386) digest=a30c618690b4aecf521c10ea2ec199aa13cff54696d3cecd5fa4502abdb2985a ;;
+    riscv64) digest=b506a84bfc8ca80af612917e533698d96120ca4e0749a19aafbab47b5c9eeb0f ;;
+    s390x) digest=c001e9bfa2126d96b12d6408d0b4d5d7efeccf446ecb11dd63750100c7ead85f ;;
+    *) return 1 ;;
+  esac
+  printf 'app/%s\thttps://github.com/HyNetworks/hysteria/releases/download/app/%s/hysteria-linux-%s\tsha256:%s\n' \
+    "$version" "$version" "$arch" "$digest"
+}
+
+hysteria_realm_ssh_core() {
+  local target="$1" url="$2" digest="$3" realm_host="$4"
+  local answer host username port
+  read -rp "Download automatically through SSH on the Realm server? [Y/n]: " answer || return 1
+  case "${answer,,}" in ""|y|yes) ;; *) return 1 ;; esac
+  gecko_ensure_system_tools ssh || return 1
+  read -rp "Realm SSH address [$realm_host]: " host || return 1
+  host="${host:-$realm_host}"
+  read -rp "Realm SSH user [root]: " username || return 1
+  username="${username:-root}"
+  read -rp "Realm SSH port [22]: " port || return 1
+  port="${port:-22}"
+  [[ "$host" =~ ^[[:alnum:]][[:alnum:].:-]*$ && "$username" =~ ^[[:alnum:]_][[:alnum:]_.-]*$ ]] &&
+    hysteria_realm_valid_port "$port" || { echo "Invalid SSH address, username or port."; return 1; }
+  [[ "$url" =~ ^https://github\.com/[[:alnum:]_.%-]+(/[[:alnum:]_.%-]+)+$ ]] || return 1
+  ssh -T -o StrictHostKeyChecking=ask -o ConnectTimeout=8 -o ConnectionAttempts=1 \
+    -p "$((10#$port))" -l "$username" -- "$host" \
+    "curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 90 -- '$url'" \
+    >"$target" && hysteria_realm_verify_digest "$digest" "$target" && chmod 0755 "$target" || {
+      echo "Realm SSH download or SHA-256 verification failed."
+      return 1
+    }
+}
+
+hysteria_realm_auto_core() {
+  local target="$1" minimum="$2" realm_host="$3" info="" pinned tag url digest version last_url=""
+  gecko_ensure_system_tools sha256sum || return 1
+  pinned="$(hysteria_realm_pinned_core || true)"
+  if command -v python3 >/dev/null 2>&1; then
+    echo "Checking the official Hysteria release on GitHub..."
+    info="$(hysteria_latest_release_info --connect-timeout 6 --max-time 12 || true)"
+  fi
+  if [[ -n "$info" ]]; then
+    IFS=$'\t' read -r tag url digest <<<"$info"
+    if [[ "$tag" == app/* && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] &&
+      hysteria_realm_core_supports "${tag#app/}" "$minimum"; then
+      last_url="$url"
+      if hysteria_realm_download "$url" "$digest" "$target" --connect-timeout 8 --max-time 90 &&
+        version="$(hysteria_version_from_binary "$target")" && [[ "$version" == "${tag#app/}" ]]; then
+        return 0
+      fi
+      [[ -n "$pinned" ]] || pinned="$info"
+    fi
+  fi
+  [[ -n "$pinned" ]] || { echo "No verified fallback Core for this CPU architecture."; return 1; }
+  IFS=$'\t' read -r tag url digest <<<"$pinned"
+  hysteria_realm_core_supports "${tag#app/}" "$minimum" || return 1
+  if [[ "$url" != "$last_url" ]]; then
+    printf 'Trying the official %s download directly.\n' "${tag#app/}"
+    if hysteria_realm_download "$url" "$digest" "$target" --connect-timeout 8 --max-time 90 &&
+      version="$(hysteria_version_from_binary "$target")" && [[ "$version" == "${tag#app/}" ]]; then
+      return 0
+    fi
+  fi
+  hysteria_realm_ssh_core "$target" "$url" "$digest" "$realm_host" &&
+    version="$(hysteria_version_from_binary "$target")" && [[ "$version" == "${tag#app/}" ]]
+}
+
 hysteria_realm_prepare_core() {
-  local target="$1" minimum="$2" installed="/usr/local/bin/hysteria" current=""
-  local choice default=2 source info tag url digest version
+  local target="$1" minimum="$2" realm_host="$3" installed="/usr/local/bin/hysteria" current=""
+  local choice default=2 source version
   if [[ ! -x "$installed" ]]; then
     installed="$(type -P hysteria || true)"
   fi
@@ -5713,22 +5799,13 @@ hysteria_realm_prepare_core() {
     default=1
     printf ' 1) Use installed Hysteria Core (%s)\n' "$current"
   fi
-  echo " 2) Download the latest official Hysteria Core"
+  echo " 2) Download an official Hysteria Core automatically"
   echo " 3) Use an official Hysteria binary already copied to this server"
   read -rp "Hysteria Core source [$default]: " choice || return 1
   choice="${choice:-$default}"
 
   if [[ "$choice" == 2 ]]; then
-    echo "Checking the official Hysteria release on GitHub..."
-    if gecko_ensure_system_tools python3 sha256sum &&
-      info="$(hysteria_latest_release_info --connect-timeout 6 --max-time 12)"; then
-      IFS=$'\t' read -r tag url digest <<<"$info"
-      if [[ "$tag" == app/* ]] && hysteria_realm_core_supports "${tag#app/}" "$minimum" &&
-        hysteria_realm_download "$url" "$digest" "$target" &&
-        version="$(hysteria_version_from_binary "$target")" && [[ "$version" == "${tag#app/}" ]]; then
-        return 0
-      fi
-    fi
+    hysteria_realm_auto_core "$target" "$minimum" "$realm_host" && return 0
     echo "Could not fetch and verify the official Hysteria Core. You can continue with a local binary."
     choice=3
   fi
@@ -5824,7 +5901,7 @@ hysteria_realm_install_backend() (
       "$obfs_type" "$obfs_type" "$obfs_password"
     obfs_query="&obfs=$obfs_type&obfs-password=$obfs_password"
   fi
-  hysteria_realm_prepare_core "$stage/hy2-realm-core" "$minimum_version" || return 1
+  hysteria_realm_prepare_core "$stage/hy2-realm-core" "$minimum_version" "${domain,,}" || return 1
   version="$(hysteria_version_from_binary "$stage/hy2-realm-core")" || return 1
 
   {
